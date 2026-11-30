@@ -26,6 +26,7 @@
   .sizes input { width:auto; } .hidden { display:none; } input[type=radio] { width:auto; }
   .steps { display:flex; gap:4px; margin-top:12px; } .step { flex:1; font-size:12px; text-align:center; padding:6px 2px; border-bottom:3px solid var(--line); color:var(--mute); }
   .step.now { border-color:var(--accent); color:var(--ink); font-weight:600; } .step.past { border-color:var(--good); }
+  .me { width:96px; height:96px; border-radius:50%; object-fit:cover; display:block; margin-top:8px; background:#e5e7eb; }
   .masked { font:600 18px/1.8 ui-monospace,monospace; letter-spacing:1px; } button.masked.chosen { background:#eef3ff; border-width:2px; } .price { font-weight:600; margin-top:12px; }
 </style>
 </head>
@@ -93,6 +94,7 @@ function picker(mode, onPick, onType) {
       if (byNumber && digits.length < 5) { tell("Type at least 5 digits of the number."); return; }
       if (byNumber && digits.length > 10) { tell("That is more than 10 digits."); return; }
       const full = byNumber && digits.length === 10;
+      tell("Searching…");
       try {
         // a part-typed number is looked up by its first 5 digits only
         const hits = await authed("searchMembers", { q: byNumber && !full ? digits.slice(0, 5) : typed, mode });
@@ -202,14 +204,15 @@ async function authed(action, data) {
 // a button that stays disabled while its request is running
 function action(label, fn, cls) {
   const b = el("button", cls ? { class: cls, text: label } : { text: label });
-  b.addEventListener("click", guard(async () => { b.disabled = true; try { await fn(); } finally { b.disabled = false; } }));
+  b.addEventListener("click", guard(async () => { b.disabled = true; b.textContent = "Please wait…"; try { await fn(); } finally { b.disabled = false; b.textContent = label; } }));
   return b;
 }
 function backHome() { return el("button", { class: "alt", text: "Back to start", onclick: () => { say(""); home(); } }); }
-function afterSend(d) { if (d && d.sendFailed) say("Saved, but a message could not be sent. Use the “Send my link” button below."); }
+function afterSend(d, s) { if (d && d.sendFailed) { say("Saved, but your link could not be sent."); $("banner").appendChild(resendButton(s)); } }
 async function openRegistration(d) {
   const sess = session(); if (sess) session(Object.assign(sess, { has: true }));
-  store("reg", { regId: d.regId, key: d.key }); await statusView(); afterSend(d);
+  const s = { regId: d.regId, key: d.key };
+  store("reg", s); await statusView(false, d); afterSend(d, s);
 }
 // this email already has a saved registration: offer its link before starting anything new
 function afterEmail(next) {
@@ -267,6 +270,7 @@ function memberStep(mode) {
     forget();
     const mine = turn;
     try {
+      area.appendChild(note("Please wait…"));
       const d = await authed("memberPhones", { memberId: p.memberId });
       if (mine !== turn) return;
       area.textContent = "";
@@ -380,13 +384,16 @@ function detailsStep(s, d) {
   const nameBox = isMember ? el("input", { maxlength: "60", autocomplete: "name" }) : null;
   const pic = isMember ? el("input", { type: "file", accept: "image/*" }) : null;
   let photo = "", reading = false;
+  const preview = el("img", { class: "me hidden", alt: "Your picture", referrerpolicy: "no-referrer" });
+  const showPic = (src) => { preview.classList.toggle("hidden", !src); if (src) preview.src = src; };
+  showPic(d.photo);
   if (pic) pic.addEventListener("change", guard(async () => {
     photo = ""; if (!pic.files[0]) return;
     reading = true;
-    try { photo = await smallPhoto(pic.files[0]); } catch (e) { pic.value = ""; throw new Error("That picture could not be read. Choose a JPG or PNG."); } finally { reading = false; }
+    try { photo = await smallPhoto(pic.files[0]); showPic(photo); } catch (e) { pic.value = ""; throw new Error("That picture could not be read. Choose a JPG or PNG."); } finally { reading = false; }
   }));
   const kids = [header(d)];
-  if (nameBox) { nameBox.value = d.name; kids.push(field("Your name (correct it if needed)", nameBox), field("Your picture (optional: choose one to add or change it)", pic)); }
+  if (nameBox) { nameBox.value = d.name; kids.push(field("Your name (correct it if needed)", nameBox), field("Your picture (optional: choose one to add or change it)", pic), preview); }
   if (gkBox) { if (d.goalkeeper) gkBox.check(); kids.push(gkBox); }
   kids.push(field("Food preference", food));
   if (posField) kids.push(posField);
@@ -398,9 +405,9 @@ function detailsStep(s, d) {
   kids.push(price, action("Save and continue", async () => {
     const g = !!(gkBox && gkBox.isGk());
     if (reading) throw new Error("The picture is still loading. Try again.");
-    await api("saveDetails", { regId: s.regId, key: s.key, name: nameBox ? nameBox.value.trim() : undefined, photo: photo || undefined, food: food.value, goalkeeper: g, jersey: jersey ? jersey.value() : [], position: pos && !g ? pos.value2() : [] }, true);
-    await statusView();
-  }), resendButton(s), withdrawButton(s));
+    const saved = await api("saveDetails", { regId: s.regId, key: s.key, name: nameBox ? nameBox.value.trim() : undefined, photo: photo || undefined, food: food.value, goalkeeper: g, jersey: jersey ? jersey.value() : [], position: pos && !g ? pos.value2() : [] }, true);
+    await statusView(false, saved);
+  }), withdrawButton(s));
   screen(3, "Your details", kids);
   upd();
 }
@@ -420,31 +427,31 @@ function payButton(s, d) {
     if (p.mode === "YOUPI" && p.checkoutUrl) window.location.href = p.checkoutUrl; else await statusView();
   });
 }
-async function statusView(edit) {
+async function statusView(edit, known) {
   clearTimeout(pollTimer);
   const s = store("reg");
   if (!s) return home();
-  const d = await api("status", { regId: s.regId, key: s.key }, true);
+  const d = known || await api("status", { regId: s.regId, key: s.key }, true);
   const poll = (sec) => { pollTimer = setTimeout(guard(() => statusView()), sec * 1000); };
   const again = () => el("button", { class: "alt", text: "Start a new registration", onclick: () => { store("reg", null); home(); } });
   const msg = (text, cls) => el("div", { class: "msg " + (cls || "ok"), text });
   if (d.status === "AWAITING_REFS") {
     screen(2, "Waiting for your reference", [header(d), msg("Your request was sent to your reference. They have until " + when(d.expires) + " to answer."),
-      note("You will get the answer by WhatsApp and email. You can close this page and come back with your link."), resendButton(s), withdrawButton(s)]);
+      note("You will get the answer by WhatsApp and email. You can close this page and come back with the link emailed to you."), withdrawButton(s)]);
     return poll(30);
   }
   if (d.status === "DRAFT" || d.status === "APPROVED_DRAFT") {
     if (edit === true || !d.detailsDone) return detailsStep(s, d);
-    const kids = [header(d), note("Food: " + d.food + (d.jersey ? " · Jersey: " + d.jersey : "") + (d.position ? " · Position: " + d.position : ""))];
+    const kids = [header(d), ...(d.photo ? [el("img", { class: "me", alt: "Your picture", referrerpolicy: "no-referrer", src: d.photo })] : []), note("Food: " + d.food + (d.jersey ? " · Jersey: " + d.jersey : "") + (d.position ? " · Position: " + d.position : ""))];
     if (d.status === "APPROVED_DRAFT") kids.push(msg("Your reference accepted. Pay before " + when(d.expires) + "."));
     if (d.type === "MEMBER" || d.type === "OUTSIDER") kids.push(note("Your slot is held only after you press Pay, for " + CFG.holdMinutes + " minutes."));
-    kids.push(payButton(s, d), action("Change details", () => statusView(true), "alt"), resendButton(s), withdrawButton(s));
+    kids.push(payButton(s, d), action("Change details", () => statusView(true), "alt"), withdrawButton(s));
     return screen(4, "Pay ₹" + d.amount, kids);
   }
   if (d.status === "PENDING_PAYMENT") {
     const kids = [header(d)];
     if (d.holdUntil && (d.type === "MEMBER" || d.type === "OUTSIDER")) kids.push(note("Your slot is held until " + when(d.holdUntil) + "."));
-    kids.push(payButton(s, d), action("I have paid: check now", () => statusView(), "alt"), note("Do not pay twice. If money has left your account and this page does not update, contact the admin."), resendButton(s));
+    kids.push(payButton(s, d), action("I have paid: check now", () => statusView(), "alt"), note("Do not pay twice. If money has left your account and this page does not update, contact the admin."));
     screen(4, "Pay ₹" + d.amount, kids);
     return poll(30);
   }
@@ -453,7 +460,7 @@ async function statusView(edit) {
     return d.held ? undefined : poll(30);
   }
   if (d.status === "CONFIRMED") {
-    return screen(5, "Registration confirmed", [header(d), msg("Your QR coupons (" + (d.type === "VISITOR" ? "breakfast and lunch" : "breakfast, lunch and jersey") + ") have been emailed to you. Check spam if you do not see them."), resendButton(s), again()]);
+    return screen(5, "Registration confirmed", [header(d), msg("Your QR coupons (" + (d.type === "VISITOR" ? "breakfast and lunch" : "breakfast, lunch and jersey") + ") have been emailed to you. Check spam if you do not see them."), again()]);
   }
   const why = { REJECTED: "Your reference did not accept the request.", EXPIRED: "The time limit passed. Please register again.", CANCELLED: "This registration was cancelled." }[d.status] || "Status: " + d.status;
   screen(2, "Registration closed", [header(d), msg(why, "err"), again()]);
@@ -506,7 +513,7 @@ function home() {
     }
     kids.forEach((k) => step2.appendChild(k));
   };
-  const top = saved ? [el("button", { class: "alt", text: "Continue my registration " + saved.regId, onclick: guard(() => statusView()) })] : [];
+  const top = saved ? [action("Continue my registration " + saved.regId, () => statusView(), "alt")] : [];
   show(el("div", {}, top.concat([
     el("h2", { text: "Are you playing?" }),
     el("div", { class: "tabs" }, [el("button", { text: "I will play", onclick: () => choose("PLAYER") }), el("button", { text: "I will not play", onclick: () => choose("NONPLAYER") })]),
@@ -516,6 +523,7 @@ function home() {
 
 (async function init() {
   try {
+    show(el("div", { class: "card", text: "Loading…" }));
     CFG = await api("config", {});
     $("title").textContent = CFG.edition + " Registration";
     if (CFG.testMode) $("testbar").classList.remove("hidden");
