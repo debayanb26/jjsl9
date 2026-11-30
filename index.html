@@ -18,25 +18,29 @@
   button:disabled { opacity:.5; cursor:default; }
   .tabs { display:flex; gap:8px; } .tabs button { margin:0; }
   .msg { padding:10px 12px; border-radius:8px; margin:10px 0; } .err { background:#fee4e2; color:var(--bad); } .ok { background:#d1fadf; color:var(--good); } .note { color:var(--mute); font-size:14px; }
-  .people { display:grid; grid-template-columns:repeat(auto-fill,minmax(120px,1fr)); gap:8px; margin-top:8px; }
-  .person { border:2px solid var(--line); border-radius:10px; padding:8px; text-align:center; cursor:pointer; background:#fff; }
+  .people { display:grid; grid-template-columns:repeat(auto-fill,minmax(120px,1fr)); gap:8px; margin-top:8px; } .people > .note { grid-column:1 / -1; }
+  .person {border:2px solid var(--line); border-radius:10px; padding:8px; text-align:center; cursor:pointer; background:#fff; }
   .person.sel { border-color:var(--accent); background:#eef3ff; } .person img { width:72px; height:72px; border-radius:50%; object-fit:cover; background:#e5e7eb; }
   .person div { font-size:14px; margin-top:4px; word-break:break-word; }
   .sizes { display:flex; flex-wrap:wrap; gap:8px; } .sizes label { display:flex; align-items:center; gap:6px; margin:0; font-weight:500; border:1px solid var(--line); border-radius:8px; padding:8px 12px; }
-  .sizes input { width:auto; } .hidden { display:none; } .qr { display:block; margin:8px auto; }
+  .sizes input { width:auto; } .hidden { display:none; } input[type=radio] { width:auto; }
+  .steps { display:flex; gap:4px; margin-top:12px; } .step { flex:1; font-size:12px; text-align:center; padding:6px 2px; border-bottom:3px solid var(--line); color:var(--mute); }
+  .step.now { border-color:var(--accent); color:var(--ink); font-weight:600; } .step.past { border-color:var(--good); }
+  .masked { font:600 18px/1.8 ui-monospace,monospace; letter-spacing:1px; } button.masked.chosen { background:#eef3ff; border-width:2px; } .price { font-weight:600; margin-top:12px; }
 </style>
 </head>
 <body>
 <main>
   <h1 id="title">Registration</h1>
   <div id="sub" class="note"></div>
+  <div id="testbar" class="msg err hidden">TEST MODE: WhatsApp messages are not really sent.</div>
   <div id="banner"></div>
   <div id="view"></div>
 </main>
 <script>
 "use strict";
 // Set after deploying the Apps Script web app (Deploy > New deployment > Web app, access: Anyone).
-const API_URL = "REPLACE_WITH_WEB_APP_URL";
+const API_URL = "https://script.google.com/macros/s/AKfycbxV-Z2oJIg419nCzoLh5HD-LNpXZ-mCVuPvgGGfxvGFCDdvPgmMyuh0pcM4yc1Dmbul/exec";
 
 const $ = (id) => document.getElementById(id);
 function el(tag, attrs, kids) {
@@ -61,26 +65,48 @@ async function api(action, data, post) {
 function guard(fn) { return async (...a) => { say(""); try { await fn(...a); } catch (e) { say(e.message); } }; }
 
 let CFG = null;
-const sel = { member: null, refs: [] };
 
 // ---------- shared widgets ----------
 function personCard(p, selected, onclick) {
   const img = el("img", { alt: "", loading: "lazy", referrerpolicy: "no-referrer" });
   if (p.photo) img.src = p.photo;
-  return el("div", { class: "person" + (selected ? " sel" : ""), onclick }, [img, el("div", { text: p.name })]);
+  const text = el("div", {}, [el("div", { text: p.name + (p.nickname ? " (" + p.nickname + ")" : "") })]);
+  if (p.phones && p.phones.length) text.appendChild(el("div", { class: "note", text: p.phones.join("  ·  ") }));
+  if (p.full) text.appendChild(el("div", { class: "note", text: "No free guest place now" }));
+  return el("div", { class: "person" + (selected ? " sel" : ""), onclick }, [img, text]);
 }
-function picker(onPick, isSelected) {
+function picker(mode, onPick, onType) {
   const box = el("div", { class: "people" });
-  const q = el("input", { type: "search", placeholder: "Type at least 2 letters of the name", autocomplete: "off" });
+  const forRef = mode === "REFERENCE";
+  const q = el("input", { type: "search", placeholder: forRef ? "Reference\u2019s name (2\u20133 letters), or 5 digits of their number" : "2\u20133 letters of your name, or 5 digits of your number", autocomplete: "off" });
+  const tell = (t) => { box.textContent = ""; box.appendChild(el("div", { class: "note", text: t })); };
   let timer;
   q.addEventListener("input", () => {
     clearTimeout(timer);
+    if (onType) onType();   // searching again: forget the name chosen before
+    box.querySelectorAll(".person").forEach((c) => c.classList.remove("sel"));
     timer = setTimeout(async () => {
-      box.textContent = "";
-      if (q.value.trim().length < 2) return;
-      try { (await api("search", { q: q.value.trim() })).forEach((p) => box.appendChild(personCard(p, isSelected(p), () => { onPick(p); q.dispatchEvent(new Event("input")); }))); }
-      catch (e) { say(e.message); }
-    }, 300);
+      const typed = q.value.trim(), byNumber = /^[\d\s+()-]+$/.test(typed);
+      let digits = typed.replace(/^\+\s*91/, "").replace(/\D/g, "").replace(/^0/, "");
+      if (digits.length === 12 && digits.startsWith("91")) digits = digits.slice(2);
+      if (typed.length < 2) { box.textContent = ""; return; }
+      if (byNumber && digits.length < 5) { tell("Type at least 5 digits of the number."); return; }
+      if (byNumber && digits.length > 10) { tell("That is more than 10 digits."); return; }
+      const full = byNumber && digits.length === 10;
+      try {
+        // a part-typed number is looked up by its first 5 digits only
+        const hits = await authed("searchMembers", { q: byNumber && !full ? digits.slice(0, 5) : typed, mode });
+        if (q.value.trim() !== typed) return;   // an older answer arriving late
+        if (!hits.length) { tell(forRef ? "No JJFC reference found. Try another spelling, their pet name or their number. Not every member can be a reference." : full ? "This number is not in the list. Try your name or pet name." : byNumber ? "No number starts with these digits. Try your name or pet name." : "No name found. Try another spelling, your pet name or your number."); return; }
+        box.textContent = "";
+        hits.forEach((p) => {
+          if (full) p.typed = digits;
+          const card = personCard(p, false, () => { box.querySelectorAll(".person").forEach((c) => c.classList.remove("sel")); card.classList.add("sel"); onPick(p); });
+          box.appendChild(card);
+        });
+        if (byNumber && !full) box.appendChild(el("div", { class: "note", text: forRef ? "Not seeing your reference? Type all 10 digits, or their name." : "Not seeing yourself? Type all 10 digits, or your name." }));
+      } catch (e) { say(e.message); }
+    }, 500);
   });
   return el("div", {}, [q, box]);
 }
@@ -101,6 +127,7 @@ function jerseyBox() {
     wrap.appendChild(el("label", {}, [cb, s]));
   });
   wrap.value = () => boxes.filter((b) => b.checked).map((b) => b.value);
+  wrap.set = (list) => { boxes.forEach((b) => { b.checked = list.includes(b.value); }); sync(); };
   return wrap;
 }
 function jerseyLabel() {
@@ -118,6 +145,7 @@ function positionBox() {
     const sl = el("select", {}); sl.appendChild(el("option", { value: "", text: "Choose…" }));
     CFG.positions.forEach((x) => sl.appendChild(el("option", { value: x, text: x })));
     sl.value2 = () => (sl.value ? [sl.value] : []);
+    sl.set = (list) => { sl.value = list[0] || ""; };
     return sl;
   }
   const wrap = el("div", { class: "sizes" }), boxes = [];
@@ -127,6 +155,7 @@ function positionBox() {
     boxes.push(cb); wrap.appendChild(el("label", {}, [cb, x]));
   });
   wrap.value2 = () => boxes.filter((b) => b.checked).map((b) => b.value);
+  wrap.set = (list) => { boxes.forEach((b) => { b.checked = list.includes(b.value); }); };
   return wrap;
 }
 const POS_NOTE = { GKP: "Goalkeeper", DEF: "Defender", MID: "Midfielder", FWD: "Forward" };
@@ -146,260 +175,355 @@ function gkChooser(kind, onChange) {
   box.appendChild(no.node); box.appendChild(yes.node);
   if (!CFG.fieldFull) no.r.checked = true; else if (!CFG.gkFull) yes.r.checked = true;
   box.isGk = () => yes.r.checked;
+  box.check = () => { yes.r.disabled = false; yes.r.checked = true; };
   box.fee = () => (yes.r.checked ? gkFee : fieldFee);
   return box;
 }
 function field(label, input) { return el("div", {}, [el("label", { text: label }), input]); }
 
-// ---------- forms ----------
-// Players from the member list: only through the personal link the club sent (?invite=...).
-async function inviteView(invite) {
-  let info;
-  try { info = await api("inviteInfo", { invite }, true); }
-  catch (e) { store("invite", null); return show(el("div", { class: "card" }, [el("h2", { text: "This link does not work" }), el("div", { text: e.message })])); }
-  store("invite", invite);
-  const who = el("div", { class: "people", style: "grid-template-columns:140px" }, [personCard({ name: info.name, photo: info.photo }, true, () => {})]);
-  const kids = [el("h2", { text: "Welcome, " + info.name }), who];
-  if (info.pending && info.pending.length) {
-    kids.push(el("div", { class: "msg ok", text: "Someone has asked you to accept them as your guest:" }));
-    info.pending.forEach((x) => {
-      const b = el("button", { class: "alt", text: "Accept " + x.outsiderName + " (" + (x.kind || "guest") + ")", onclick: guard(async () => {
-        await api("confirmRef", { token: x.token, invite }, true); say("Thank you, confirmed.", "ok"); b.disabled = true;
-      }) });
-      kids.push(b);
-    });
-    kids.push(el("div", { class: "note", text: "Accept only people you personally know (friends or family). Each member can accept at most " + CFG.refsPerMember + " guests in total (new players and visitors together)." }));
-  }
-  if (info.registered) {
-    store("reg", { regId: info.regId, key: info.key });
-    kids.push(el("div", { class: "note", text: "You already have a registration (" + info.regId + ")." }));
-    kids.push(el("button", { text: "Continue my registration", onclick: guard(statusView) }));
-    return show(el("div", { class: "card" }, kids));
-  }
-  if (CFG.window === "BEFORE") { kids.push(el("div", { text: "Registration opens on " + new Date(CFG.earlyOpen).toLocaleString() + "." })); return show(el("div", { class: "card" }, kids)); }
-  if (CFG.window === "CLOSED") { kids.push(el("div", { text: "Registration is closed." })); return show(el("div", { class: "card" }, kids)); }
-  const email = el("input", { type: "email", placeholder: "you@example.com", autocomplete: "email" });
-  const food = foodSelect(true), jersey = jerseyBox(), pos = positionBox();
-  const role = el("select", {}, [
-    el("option", { value: "PLAYER", text: "I will play — ₹" + CFG.fees.MEMBER }),
-    el("option", { value: "NONPLAYING", text: "I will not play, but I will take part — ₹" + CFG.fees.NONPLAYING })
+// ---------- session, steps ----------
+const STEPS = ["Email", "Your number", "Details", "Payment", "Done"];
+function stepBar(n) {
+  return el("div", { class: "steps", "aria-label": "Step " + n + " of " + STEPS.length }, STEPS.map((s, i) => el("div", { class: "step" + (i + 1 === n ? " now" : i + 1 < n ? " past" : ""), text: (i + 1) + ". " + s })));
+}
+function screen(step, title, kids) { show(el("div", {}, [stepBar(step), el("div", { class: "card" }, [el("h2", { text: title })].concat(kids))])); }
+function note(text) { return el("div", { class: "note", text }); }
+function session(v) {
+  try {
+    if (v === undefined) { const s = JSON.parse(sessionStorage.getItem("sess")); return s && Number(String(s.session).split(".")[0]) > Date.now() ? s : null; }
+    sessionStorage.setItem("sess", JSON.stringify(v));
+  } catch (e) { return null; }
+}
+// calls that need a verified email
+async function authed(action, data) {
+  try { return await api(action, Object.assign({}, data, session()), true); }
+  catch (e) { if (e.code === "SESSION") { session(null); emailStep(home); } throw e; }
+}
+// a button that stays disabled while its request is running
+function action(label, fn, cls) {
+  const b = el("button", cls ? { class: cls, text: label } : { text: label });
+  b.addEventListener("click", guard(async () => { b.disabled = true; try { await fn(); } finally { b.disabled = false; } }));
+  return b;
+}
+function backHome() { return el("button", { class: "alt", text: "Back to start", onclick: () => { say(""); home(); } }); }
+function afterSend(d) { if (d && d.sendFailed) say("Saved, but a message could not be sent. Use the “Send my link” button below."); }
+async function openRegistration(d) {
+  const sess = session(); if (sess) session(Object.assign(sess, { has: true }));
+  store("reg", { regId: d.regId, key: d.key }); await statusView(); afterSend(d);
+}
+// this email already has a saved registration: offer its link before starting anything new
+function afterEmail(next) {
+  const sess = session();
+  if (!sess || !sess.has) return next();
+  screen(2, "You already have a saved registration", [
+    note("This verified email has a registration in progress or completed. The link goes only to the email and mobile number saved on it."),
+    action("Send my link again", async () => { const d = await authed("resendLink", {}); say(d.sent ? "Sent to the saved email and number." : "No open registration was found for this email.", d.sent ? "ok" : "err"); }),
+    action("Start another registration", async () => { say(""); await next(); }, "alt"),
+    backHome()
   ]);
-  const posField = field(posLabel(), pos);
-  const gkBox = CFG.gkEnabled ? gkChooser("MEMBER", () => upd()) : null;
-  const upd = () => {
-    const p = role.value === "PLAYER", g = p && gkBox && gkBox.isGk();
-    posField.classList.toggle("hidden", !p || g);
-    if (gkBox) gkBox.classList.toggle("hidden", !p);
-    const fee = p ? (gkBox ? gkBox.fee() : CFG.fees.MEMBER) : CFG.fees.NONPLAYING;
-    btn.textContent = (p ? (g ? "Register as goalkeeper" : "Register as player") : "Register as non-playing member") + " (₹" + fee + ") and continue to payment";
-  };
-  const btn = el("button", { text: "", onclick: guard(async () => {
-    btn.disabled = true;
-    try {
-      const g = role.value === "PLAYER" && gkBox && gkBox.isGk();
-      const d = await api("registerMember", { invite, role: role.value, goalkeeper: !!g, email: email.value.trim(), food: food.value, jersey: jersey.value(), position: role.value === "PLAYER" && !g ? pos.value2() : [] }, true);
-      store("reg", { regId: d.regId, key: d.key }); await statusView();
-    } finally { btn.disabled = false; }
-  }) });
-  role.addEventListener("change", upd);
-  if (info.food) food.options[0].text = "Same as last edition (" + info.food + ")";
-  kids.push(field("How will you take part?", role));
-  if (gkBox) kids.push(gkBox);
-  kids.push(field("Email (confirmation and QR coupons come here)", email), field("Food preference", food),
-    posField, jerseyLabel(), jersey, btn);
-  upd();
-  show(el("div", { class: "card" }, kids));
 }
-// Non-playing member and visitor: open to anyone.
-function openForm(category) {
-  const isVisitor = category === "VISITOR";
-  const needRef = isVisitor && CFG.visitorMode === "REFERENCE";
-  const refs = [];
-  const chosen = el("div", { class: "note", text: "Member chosen: none" });
-  const name = el("input", { maxlength: "60", autocomplete: "name" }), phone = el("input", { type: "tel", inputmode: "numeric", placeholder: "10-digit mobile" });
-  const email = el("input", { type: "email" }), food = foodSelect(false), jersey = isVisitor ? null : jerseyBox();
-  const fee = CFG.fees[category];
-  const btn = el("button", { text: needRef ? "Send request to my member (pay ₹" + fee + " after they accept)" : "Register (₹" + fee + ") and continue to payment", onclick: guard(async () => {
-    btn.disabled = true;
-    try {
-      const d = await api("registerOpen", { category, name: name.value.trim(), phone: phone.value.trim(), email: email.value.trim(), food: food.value, jersey: jersey ? jersey.value() : [], refMemberIds: refs.map((r) => r.memberId) }, true);
-      store("reg", { regId: d.regId, key: d.key }); store("refs", d.refs || null); await statusView();
-    } finally { btn.disabled = false; }
-  }) });
-  const kids = [
-    el("h2", { text: isVisitor ? "Visitor — ₹" + fee : "Non-playing member — ₹" + fee }),
-    el("div", { class: "note", text: isVisitor ? "Includes breakfast and lunch on " + CFG.eventDate + "." : "Includes your jersey, breakfast and lunch on " + CFG.eventDate + "." }),
-    field("Full name", name), field("Mobile", phone), field("Email (confirmation and QR coupons come here)", email), field("Food preference", food)
-  ];
-  if (!isVisitor) kids.push(jerseyLabel(), jersey);
-  if (needRef) {
-    kids.splice(2, 0, el("div", { class: "note", text: "Choose ONE club member who knows you (a friend or family member). They get your request on their personal page; once they accept, you can pay. Each member can accept only a few guests." }));
-    kids.push(el("label", { text: "Club member who knows you" }), picker((p) => { refs.length = 0; refs.push(p); chosen.textContent = "Member chosen: " + p.name; }, (p) => refs.some((r) => r.memberId === p.memberId)), chosen);
-  }
-  kids.push(btn);
-  return el("div", { class: "card" }, kids);
-}
-function outsiderForm() {
-  sel.refs = [];
-  const need = CFG.refsRequired;
-  const chosen = el("div", { class: "note", text: "Member chosen: none" });
-  const name = el("input", { maxlength: "60", autocomplete: "name" }), phone = el("input", { type: "tel", inputmode: "numeric", placeholder: "10-digit mobile" });
-  const email = el("input", { type: "email" }), food = foodSelect(false), jersey = jerseyBox(), pos = positionBox();
-  const posField = field(posLabel(), pos);
-  const gkBox = CFG.gkEnabled ? gkChooser("OUTSIDER", () => upd()) : null;
-  const upd = () => {
-    const g = gkBox && gkBox.isGk();
-    posField.classList.toggle("hidden", !!g);
-    btn.textContent = "Submit for review (" + (g ? "goalkeeper " : "") + "₹" + (gkBox ? gkBox.fee() : CFG.fees.OUTSIDER) + " after " + (need === 1 ? "the member accepts" : "the members accept") + ")";
-  };
-  const btn = el("button", { text: "", onclick: guard(async () => {
-    btn.disabled = true;
-    try {
-      const g = !!(gkBox && gkBox.isGk());
-      const d = await api("registerOutsider", { name: name.value.trim(), phone: phone.value.trim(), email: email.value.trim(), food: food.value, goalkeeper: g, jersey: jersey.value(), position: g ? [] : pos.value2(), refMemberIds: sel.refs.map((r) => r.memberId) }, true);
-      store("reg", { regId: d.regId, key: d.key }); store("refs", d.refs); await statusView();
-    } finally { btn.disabled = false; }
-  }) });
-  const refresh = () => { chosen.textContent = "Member chosen: " + (sel.refs.map((r) => r.name).join(", ") || "none") + (need > 1 ? " (choose " + need + ")" : ""); };
-  const kids = [
-    el("h2", { text: "New player: you need a club member as reference" }),
-    el("div", { class: "note", text: "Your number is not in our member list. Fill in all your details and choose " + (need === 1 ? "ONE club member" : need + " club members") + " who know" + (need === 1 ? "s" : "") + " you. Your request is submitted for review: once " + (need === 1 ? "that member accepts" : "they accept") + " on their personal club page, you get the payment link (on this page and by email), and your registration is complete after you pay." })
-  ];
-  if (gkBox) kids.push(gkBox);
-  kids.push(field("Full name", name), field("Mobile", phone), field("Email", email), field("Food preference", food), posField, jerseyLabel(), jersey,
-    el("label", { text: need === 1 ? "Club member who knows you (reference)" : "Club members who know you (references)" }),
-    picker((p) => {
-      const i = sel.refs.findIndex((r) => r.memberId === p.memberId);
-      if (i >= 0) sel.refs.splice(i, 1); else if (sel.refs.length < need) sel.refs.push(p); else if (need === 1) { sel.refs.length = 0; sel.refs.push(p); }
-      refresh();
-    }, (p) => sel.refs.some((r) => r.memberId === p.memberId)),
-    chosen, btn);
-  upd();
-  return el("div", { class: "card" }, kids);
+// on a registration's own screens
+function resendButton(s) {
+  return action("Send my link to my email and WhatsApp again", async () => {
+    const d = await api("resendLink", { regId: s.regId, key: s.key }, true);
+    say(d.sendFailed ? "The link could not be sent. Try again later." : "Sent to the email and number saved on this registration.", d.sendFailed ? "err" : "ok");
+  }, "alt");
 }
 
-// ---------- status / payment ----------
+// step 1: email code
+function emailStep(next) {
+  if (session()) return afterEmail(next);
+  const email = el("input", { type: "email", placeholder: "you@example.com", autocomplete: "email" });
+  const code = el("input", { inputmode: "numeric", maxlength: "6", autocomplete: "one-time-code", placeholder: "6-digit code" });
+  const second = el("div", { class: "hidden" }, [field("Code from your email", code), action("Verify email", async () => {
+    const d = await api("verifyEmailCode", { email: email.value.trim(), code: code.value.trim() }, true);
+    session({ email: email.value.trim().toLowerCase(), session: d.session, has: d.openRegistrations > 0 });
+    await afterEmail(next);
+  })]);
+  screen(1, "Verify your email", [
+    note("Your registration link, payment confirmation and QR coupons go to this email."),
+    field("Email", email),
+    action("Email me a code", async () => { const d = await api("sendEmailCode", { email: email.value.trim() }, true); second.classList.remove("hidden"); if (d.sendFailed) say("The email could not be sent. Try again in a minute."); else say("Code sent. Check your inbox and spam folder.", "ok"); }),
+    second, backHome()
+  ]);
+}
+
+// a member's masked numbers as buttons; tapping one asks for it in full in the given box
+function maskedChoices(phones, input) {
+  const choices = phones.map((x) => {
+    const b = el("button", { type: "button", class: "alt masked", text: x });
+    b.addEventListener("click", () => { choices.forEach((c) => c.classList.remove("chosen")); b.classList.add("chosen"); input.value = ""; input.placeholder = "Type " + x + " in full"; input.focus(); });
+    return b;
+  });
+  return choices;
+}
+
+// step 2: member picks own name, then types one of the numbers shown masked
+function memberStep(mode) {
+  const area = el("div", {});
+  let turn = 0;   // only the latest choice may fill the area, even if an older answer arrives late
+  const forget = () => { turn++; area.textContent = ""; say(""); };
+  const pick = async (p) => {
+    forget();
+    const mine = turn;
+    try {
+      const d = await authed("memberPhones", { memberId: p.memberId });
+      if (mine !== turn) return;
+      area.textContent = "";
+      const nonPlaying = mode === "NONPLAYING";
+      const phone = el("input", { type: "tel", inputmode: "numeric", placeholder: "Full 10-digit number" });
+      const number = () => p.typed || phone.value.trim();
+      const kids = [el("h2", { text: d.name })];
+      if (p.typed) {
+        kids.push(note("Your number: " + p.typed + ". If this is your name, continue. To use another number, search by your name."));
+      } else {
+        kids.push(note(!d.phones.length ? "There is no number on file for you. Ask the admin to add it." : d.phones.length > 1 ? "You have " + d.phones.length + " numbers on the club list. Tap the one you want to use, then type it in full." + (nonPlaying ? "" : " The code goes to that number.") : "Number on the club list. Type it in full:"));
+        kids.push(...maskedChoices(d.phones, phone));
+        kids.push(field(nonPlaying ? "Your number" : "Your WhatsApp number", phone));
+      }
+      if (nonPlaying) {
+        kids.push(action("Continue", async () => openRegistration(await authed("openRegister", { category: "NONPLAYING", memberId: p.memberId, phone: number() }))));
+      } else {
+        const code = el("input", { inputmode: "numeric", maxlength: "6", autocomplete: "one-time-code", placeholder: "6-digit code" });
+        const ids = () => ({ memberId: p.memberId, phone: number() });
+        const second = el("div", { class: "hidden" }, [field("Code from WhatsApp", code), action("Verify number", async () => openRegistration(await authed("verifyMemberOtp", Object.assign(ids(), { code: code.value.trim() }))))]);
+        kids.push(action(p.typed ? "This is me: send WhatsApp code to " + p.typed : "Send WhatsApp code", async () => {
+          const r = await authed("startMemberOtp", ids()); second.classList.remove("hidden");
+          if (r.sendFailed) say("The code could not be sent. Try again in a minute."); else say("Code sent on WhatsApp. If it does not arrive, wait a minute before asking again.", "ok");
+        }), second);
+      }
+      kids.forEach((k) => area.appendChild(k));
+    } catch (e) { say(e.message); }
+  };
+  screen(2, mode === "NONPLAYING" ? "Non-playing member — ₹" + CFG.fees.NONPLAYING : "Find your name", [
+    note("Choose your own name. If it is not listed, you may already have a registration: verify the email you used for it to get your link again."),
+    picker(mode, pick, forget), area,
+    ...(mode === "NONPLAYING" ? [] : [
+      note("Played with us long ago, or still cannot find yourself? Register through a JJFC reference. (Already registered? Verify the email you used instead.)"),
+      action("My name is not here: register with a JJFC reference", async () => { say(""); referenceStep(); }, "alt")
+    ]),
+    backHome()
+  ]);
+}
+
+// step 2: new player with a member as reference
+function referenceStep() {
+  const name = el("input", { maxlength: "60", autocomplete: "name" });
+  const phone = el("input", { type: "tel", inputmode: "numeric", placeholder: "Your own 10-digit number", autocomplete: "tel-national" });
+  const area = el("div", {});
+  let chosen = null, refInput = null;
+  const forget = () => { chosen = null; refInput = null; area.textContent = ""; say(""); };
+  const pick = (p) => {
+    forget();
+    if (p.full) { say("This member has no free guest place now. Choose another reference."); return; }
+    chosen = p;
+    area.appendChild(el("h2", { text: "Your reference: " + p.name }));
+    if (p.typed) {   // searched by the complete number: no need to type it again
+      area.appendChild(el("div", { class: "msg ok", text: "The Approve / Reject link will go to their WhatsApp " + p.typed + "." }));
+      return;
+    }
+    refInput = el("input", { type: "tel", inputmode: "numeric", placeholder: "Reference's full 10-digit number" });
+    area.appendChild(note((p.phones.length > 1 ? "They have " + p.phones.length + " numbers on the club list. Tap one, then type it in full." : "Type their number in full.") + " The Approve / Reject link goes to that number. If you do not know it, ask them."));
+    maskedChoices(p.phones, refInput).forEach((b) => area.appendChild(b));
+    area.appendChild(field("Reference's number", refInput));
+  };
+  screen(2, "Player with a JJFC reference", [
+    note("Choose a JJFC member who knows you. They get a WhatsApp message to approve or reject within " + CFG.refHours + " hours. Ask them first. Check your own number carefully: your link is sent to it."),
+    field("Your full name", name), field("Your mobile (WhatsApp)", phone),
+    el("h2", { text: "Find your reference" }), picker("REFERENCE", pick, forget), area,
+    action("Send request", async () => {
+      if (!chosen) { say("Choose your reference from the list first."); return; }
+      const refPhone = chosen.typed || refInput.value.trim();
+      if (refPhone.replace(/\D/g, "").length < 10) { say("Type your reference's number in full."); return; }
+      await openRegistration(await authed("refStart", { name: name.value.trim(), refMemberId: chosen.memberId, refPhone, phone: phone.value.trim() }));
+    }),
+    backHome()
+  ]);
+}
+
+// step 2: visitor
+function visitorStep() {
+  const name = el("input", { maxlength: "60", autocomplete: "name" });
+  const phone = el("input", { type: "tel", inputmode: "numeric", placeholder: "10-digit mobile", autocomplete: "tel-national" });
+  screen(2, "Visitor — ₹" + CFG.fees.VISITOR, [
+    note("Includes breakfast and lunch on " + CFG.eventDate + ". Check your number carefully: your link is sent to it."),
+    field("Full name", name), field("Mobile (WhatsApp)", phone),
+    action("Continue", async () => openRegistration(await authed("openRegister", { category: "VISITOR", name: name.value.trim(), phone: phone.value.trim() }))),
+    backHome()
+  ]);
+}
+
+// ---------- steps 3 to 5 ----------
 let pollTimer = null;
-async function statusView() {
+function typeLabel(d) { return d.type === "VISITOR" ? "Visitor" : d.type === "NONPLAYING" ? "Non-playing member" : d.goalkeeper ? "Dedicated goalkeeper" : "Player"; }
+function header(d) { return note(d.name + " · " + typeLabel(d) + " · " + d.regId); }
+function when(ms) { return new Date(ms).toLocaleString(); }
+
+// centre square, 320 px, JPEG: phone photos are far too big to send as they are
+async function smallPhoto(file) {
+  const bmp = await createImageBitmap(file), side = Math.min(bmp.width, bmp.height), c = el("canvas", { width: "320", height: "320" });
+  c.getContext("2d").drawImage(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side, 0, 0, 320, 320);
+  return c.toDataURL("image/jpeg", 0.8);
+}
+function detailsStep(s, d) {
+  const isPlayer = d.type === "MEMBER" || d.type === "OUTSIDER", isMember = d.type === "MEMBER" || d.type === "NONPLAYING", hasJersey = d.type !== "VISITOR";
+  const food = foodSelect(isMember), jersey = hasJersey ? jerseyBox() : null, pos = isPlayer ? positionBox() : null;
+  const gkBox = isPlayer && CFG.gkEnabled ? gkChooser(d.type, () => upd()) : null;
+  const posField = pos ? field(posLabel(), pos) : null;
+  const price = el("div", { class: "price" });
+  const upd = () => {
+    const g = !!(gkBox && gkBox.isGk());
+    if (posField) posField.classList.toggle("hidden", g);
+    price.textContent = "Amount: ₹" + (gkBox ? gkBox.fee() : d.amount);
+  };
+  // members can correct their name and add or change their picture
+  const nameBox = isMember ? el("input", { maxlength: "60", autocomplete: "name" }) : null;
+  const pic = isMember ? el("input", { type: "file", accept: "image/*" }) : null;
+  let photo = "", reading = false;
+  if (pic) pic.addEventListener("change", guard(async () => {
+    photo = ""; if (!pic.files[0]) return;
+    reading = true;
+    try { photo = await smallPhoto(pic.files[0]); } catch (e) { pic.value = ""; throw new Error("That picture could not be read. Choose a JPG or PNG."); } finally { reading = false; }
+  }));
+  const kids = [header(d)];
+  if (nameBox) { nameBox.value = d.name; kids.push(field("Your name (correct it if needed)", nameBox), field("Your picture (optional: choose one to add or change it)", pic)); }
+  if (gkBox) { if (d.goalkeeper) gkBox.check(); kids.push(gkBox); }
+  kids.push(field("Food preference", food));
+  if (posField) kids.push(posField);
+  if (jersey) kids.push(jerseyLabel(), jersey);
+  // fill in what was saved before
+  food.value = d.food;
+  if (jersey && d.jersey) jersey.set(d.jersey.split(", "));
+  if (pos && d.position && !d.goalkeeper) pos.set(d.position.split(", "));
+  kids.push(price, action("Save and continue", async () => {
+    const g = !!(gkBox && gkBox.isGk());
+    if (reading) throw new Error("The picture is still loading. Try again.");
+    await api("saveDetails", { regId: s.regId, key: s.key, name: nameBox ? nameBox.value.trim() : undefined, photo: photo || undefined, food: food.value, goalkeeper: g, jersey: jersey ? jersey.value() : [], position: pos && !g ? pos.value2() : [] }, true);
+    await statusView();
+  }), resendButton(s), withdrawButton(s));
+  screen(3, "Your details", kids);
+  upd();
+}
+function withdrawButton(s) {
+  let armed = false;
+  const b = el("button", { class: "alt", text: "Withdraw this registration" });
+  b.addEventListener("click", guard(async () => {
+    if (!armed) { armed = true; b.textContent = "Press again to withdraw"; return; }
+    await api("cancelRequest", { regId: s.regId, key: s.key }, true); store("reg", null); home();
+  }));
+  return b;
+}
+function payButton(s, d) {
+  if (!CFG.paymentsOn) return el("div", { class: "msg err", text: "Payment is switched off while the registration is being tested. Your details are saved." });
+  return action("Pay ₹" + d.amount + " by UPI", async () => {
+    const p = await api("startPayment", { regId: s.regId, key: s.key }, true);
+    if (p.mode === "YOUPI" && p.checkoutUrl) window.location.href = p.checkoutUrl; else await statusView();
+  });
+}
+async function statusView(edit) {
   clearTimeout(pollTimer);
   const s = store("reg");
   if (!s) return home();
   const d = await api("status", { regId: s.regId, key: s.key }, true);
-  const box = el("div", { class: "card" }, [el("h2", { text: "Registration " + d.regId }), el("div", { text: d.name + (d.goalkeeper ? " (dedicated goalkeeper)" : "") })]);
-  const money = "₹" + d.amount;
+  const poll = (sec) => { pollTimer = setTimeout(guard(() => statusView()), sec * 1000); };
+  const again = () => el("button", { class: "alt", text: "Start a new registration", onclick: () => { store("reg", null); home(); } });
+  const msg = (text, cls) => el("div", { class: "msg " + (cls || "ok"), text });
   if (d.status === "AWAITING_REFS") {
-    box.appendChild(el("div", { class: "msg ok", text: "Request submitted for review. Accepted by your member: " + d.refsConfirmed + " of " + d.refsRequired }));
-    box.appendChild(el("div", { class: "note", text: "Keep this page open, or come back later: you will also get an email with the payment link once they accept. Send them the WhatsApp message below so they know." }));
-    (store("refs") || []).forEach((r) => {
-      const text = "Please accept me as your guest for " + CFG.edition + ". Open your personal club link; my request is waiting there. " + r.confirmUrl;
-      box.appendChild(el("button", { class: "alt", text: "Send to " + r.refName + " on WhatsApp", onclick: () => window.open("https://wa.me/?text=" + encodeURIComponent(text), "_blank", "noopener") }));
-    });
-    box.appendChild(el("button", { class: "alt", text: "Withdraw and choose another member", onclick: guard(async () => { await api("cancelRequest", { regId: s.regId, key: s.key }, true); store("reg", null); store("refs", null); home(); }) }));
-    pollTimer = setTimeout(guard(statusView), 8000);
-  } else if (d.status === "PENDING_PAYMENT") {
-    box.appendChild(el("div", { text: "Amount: " + money }));
-    box.appendChild(el("div", { class: "note", text: "Your slot is held for a short time while you pay. If it lapses, open this page again." }));
-    box.appendChild(el("button", { text: "Pay " + money + " by UPI", onclick: guard(startPay) }));
-  } else if (d.status === "PAID_CLAIMED") {
-    box.appendChild(el("div", { class: "msg ok", text: "UTR received. The club will verify the payment and confirm by email." }));
-  } else if (d.status === "PAID") {
-    box.appendChild(el("div", { class: "msg ok", text: "Payment received." + (d.identityOk ? "" : " The admin is verifying your identity; you will get an email once confirmed.") }));
-    pollTimer = setTimeout(guard(statusView), 15000);
-  } else if (d.status === "CONFIRMED") {
-    box.appendChild(el("div", { class: "msg ok", text: "Thank you! Your registration is complete and confirmed. Your QR coupons (" + (d.type === "VISITOR" ? "breakfast and lunch" : "breakfast, lunch and jersey")+") have been emailed to you. Check spam if you do not see them within a few minutes." }));
-  } else if (d.status === "WAITLIST") {
-    box.appendChild(el("div", { class: "msg err", text: "All slots are taken. You are on the waitlist; the admin will contact you." }));
-  } else {
-    box.appendChild(el("div", { class: "msg err", text: "Status: " + d.status + ". Start again or contact the admin." }));
-    box.appendChild(el("button", { class: "alt", text: "Start over", onclick: () => { store("reg", null); home(); } }));
+    screen(2, "Waiting for your reference", [header(d), msg("Your request was sent to your reference. They have until " + when(d.expires) + " to answer."),
+      note("You will get the answer by WhatsApp and email. You can close this page and come back with your link."), resendButton(s), withdrawButton(s)]);
+    return poll(30);
   }
-  show(box);
-}
-async function startPay() {
-  const s = store("reg");
-  const p = await api("startPayment", { regId: s.regId, key: s.key }, true);
-  if (p.mode === "YOUPI" && p.checkoutUrl) { window.location.href = p.checkoutUrl; return; }
-  if (p.mode === "UTR") {
-    const utr = el("input", { inputmode: "numeric", maxlength: "12", placeholder: "12-digit UTR from your UPI app" });
-    const card = el("div", { class: "card" }, [
-      el("h2", { text: "Pay ₹" + p.amount }),
-      el("img", { class: "qr", width: "220", height: "220", alt: "UPI QR", src: "https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=" + encodeURIComponent(p.upiUri) }),
-      el("a", { href: p.upiUri, text: "Open in UPI app (mobile)" }),
-      el("div", { class: "note", text: "Keep the payment note as " + p.note + "." }),
-      field("UTR after paying", utr),
-      el("button", { text: "Submit UTR", onclick: guard(async () => { await api("submitUtr", { regId: s.regId, key: s.key, utr: utr.value.trim() }, true); await statusView(); }) })
-    ]);
-    show(card); return;
+  if (d.status === "DRAFT" || d.status === "APPROVED_DRAFT") {
+    if (edit === true || !d.detailsDone) return detailsStep(s, d);
+    const kids = [header(d), note("Food: " + d.food + (d.jersey ? " · Jersey: " + d.jersey : "") + (d.position ? " · Position: " + d.position : ""))];
+    if (d.status === "APPROVED_DRAFT") kids.push(msg("Your reference accepted. Pay before " + when(d.expires) + "."));
+    if (d.type === "MEMBER" || d.type === "OUTSIDER") kids.push(note("Your slot is held only after you press Pay, for " + CFG.holdMinutes + " minutes."));
+    kids.push(payButton(s, d), action("Change details", () => statusView(true), "alt"), resendButton(s), withdrawButton(s));
+    return screen(4, "Pay ₹" + d.amount, kids);
   }
-  await statusView();
+  if (d.status === "PENDING_PAYMENT") {
+    const kids = [header(d)];
+    if (d.holdUntil && (d.type === "MEMBER" || d.type === "OUTSIDER")) kids.push(note("Your slot is held until " + when(d.holdUntil) + "."));
+    kids.push(payButton(s, d), action("I have paid: check now", () => statusView(), "alt"), note("Do not pay twice. If money has left your account and this page does not update, contact the admin."), resendButton(s));
+    screen(4, "Pay ₹" + d.amount, kids);
+    return poll(30);
+  }
+  if (d.status === "PAID") {
+    screen(4, "Payment received", [header(d), msg(d.held ? "We have your payment, but the admin has to check your place. You will be contacted." : "We are confirming your registration.", d.held ? "err" : "ok")]);
+    return d.held ? undefined : poll(30);
+  }
+  if (d.status === "CONFIRMED") {
+    return screen(5, "Registration confirmed", [header(d), msg("Your QR coupons (" + (d.type === "VISITOR" ? "breakfast and lunch" : "breakfast, lunch and jersey") + ") have been emailed to you. Check spam if you do not see them."), resendButton(s), again()]);
+  }
+  const why = { REJECTED: "Your reference did not accept the request.", EXPIRED: "The time limit passed. Please register again.", CANCELLED: "This registration was cancelled." }[d.status] || "Status: " + d.status;
+  screen(2, "Registration closed", [header(d), msg(why, "err"), again()]);
 }
 
-// ---------- reference confirmation page ----------
+// ---------- reference page: nothing happens until a button is pressed ----------
 async function confirmView(token) {
   const info = await api("refInfo", { token });
-  const invite = store("invite");
-  const card = el("div", { class: "card" }, [
-    el("h2", { text: "Confirm a player" }),
-    el("div", { text: info.outsiderName + " says you can vouch for them for " + CFG.edition + "." }),
-    el("div", { class: "note", text: "Confirm only if you personally know this person. You can vouch for a limited number of players." }),
-    personCard({ name: info.refName, photo: info.photo }, false, () => {})
-  ]);
-  if (info.status !== "PENDING") card.appendChild(el("div", { class: "msg ok", text: "Status: " + info.status }));
-  else if (CFG.memberAccess === "INVITE" && !invite) card.appendChild(el("div", { class: "msg err", text: "Open your own personal registration link from the club (the one sent to you on WhatsApp). This request will be waiting for you there." }));
-  else card.appendChild(el("button", { text: "Yes, I know them", onclick: guard(async () => { await api("confirmRef", { token, invite }, true); say("Thank you, confirmed.", "ok"); card.querySelector("button").disabled = true; }) }));
+  const card = el("div", { class: "card" }, [el("h2", { text: "Reference request" }),
+    el("div", { text: info.applicantName + " has named you (" + info.refName + ") as their JJFC reference for " + CFG.edition + "." }),
+    note("Approve only if you personally know this person. You can be reference for a limited number of players.")]);
+  if (info.status !== "PENDING") card.appendChild(el("div", { class: "msg ok", text: info.status === "CONFIRMED" ? "You approved this request." : info.status === "REJECTED" ? "You rejected this request." : "This request is closed." }));
+  else {
+    const decide = async (decision) => {
+      await api("decideRef", { token, decision }, true);
+      say(decision === "APPROVE" ? "Approved. Thank you." : "Rejected. Thank you.", "ok");
+      card.querySelectorAll("button").forEach((b) => b.remove());
+    };
+    card.appendChild(action("Approve: I know them", () => decide("APPROVE")));
+    card.appendChild(action("Reject", () => decide("REJECT"), "alt"));
+  }
   show(card);
 }
 
 // ---------- home ----------
 function home() {
+  clearTimeout(pollTimer);
   $("title").textContent = CFG.edition + " Registration";
   const f = CFG.fees;
-  $("sub").textContent = (CFG.eventDate ? CFG.eventDate + ". " : "") + "Player ₹" + f.MEMBER + (CFG.gkEnabled ? " (goalkeeper ₹" + CFG.gkFees.MEMBER + " member / ₹" + CFG.gkFees.OUTSIDER + " new)" : "") + " · Member not playing ₹" + f.NONPLAYING + " · Visitor ₹" + f.VISITOR + ". UPI only.";
-  if (CFG.window === "BEFORE") return show(el("div", { class: "card", text: "Registration opens on " + new Date(CFG.earlyOpen).toLocaleString() + "." }));
+  $("sub").textContent = (CFG.eventDate ? CFG.eventDate + ". " : "") + "Player ₹" + f.MEMBER + (CFG.gkEnabled ? " (goalkeeper ₹" + CFG.gkFees.MEMBER + ")" : "") + " · Member not playing ₹" + f.NONPLAYING + " · Visitor ₹" + f.VISITOR + ". UPI only.";
+  if (CFG.window === "BEFORE") return show(el("div", { class: "card", text: "Registration opens on " + when(CFG.earlyOpen) + "." }));
   if (CFG.window === "CLOSED") return show(el("div", { class: "card", text: "Registration is closed." }));
-  const saved = store("reg"), invite = store("invite");
-  const top = [];
-  if (saved) top.push(el("button", { class: "alt", text: "Continue my registration " + saved.regId, onclick: guard(statusView) }));
-  const holder = el("div", {});
-  const open = (node) => { say(""); holder.textContent = ""; holder.appendChild(node); };
-  const linkCard = (title, text) => {
-    const k = [el("h2", { text: title }), el("div", { class: "note", text })];
-    if (invite) k.push(el("button", { text: "Open my personal page", onclick: guard(() => inviteView(invite)) }));
-    return el("div", { class: "card" }, k);
-  };
-  const step2 = el("div", {});
+  const saved = store("reg"), step2 = el("div", {});
+  const go = (next) => () => { say(""); emailStep(next); };
   const choose = (kind) => {
-    say(""); holder.textContent = ""; step2.textContent = "";
+    say(""); step2.textContent = "";
+    const kids = [];
     if (kind === "PLAYER") {
-      if (CFG.playersFull) say("All player slots are taken.", "err"); else if (CFG.gkEnabled && CFG.gkFull) say("Goalkeeper slots are full.", "err"); else if (CFG.fieldFull) say("Field-player slots are full; only goalkeeper slots remain.", "err");
-      step2.appendChild(el("div", { class: "tabs" }, [
-        el("button", { class: "alt", text: "I am a club member", onclick: () => open(linkCard("Club members", "Open the personal registration link the club sent you on WhatsApp. It works only for you. If you have not received it, ask the club admin.")) }),
-        el("button", { class: "alt", text: "I am not a member (needs a member reference)", onclick: () => { if (!CFG.allowRefs) { say("New players cannot register this time."); return; } if (CFG.window === "EARLY") { say("New players can register from " + new Date(CFG.publicOpen).toLocaleString() + "."); return; } open(outsiderForm()); } })
-      ]));
+      if (CFG.playersFull) say("All player slots are taken. You can only continue a registration you already started.");
+      else if (CFG.gkEnabled && CFG.gkFull) say("Goalkeeper slots are full."); else if (CFG.fieldFull) say("Field player slots are full. Only goalkeeper slots remain.");
+      kids.push(el("button", { class: "alt", text: "JJFC group member, or played in JJSL before", onclick: go(() => memberStep("PLAYER")) }));
+      kids.push(el("button", { class: "alt", text: "I have a JJFC member as reference", onclick: () => {
+        if (!CFG.allowRefs) { say("New players cannot register this time."); return; }
+        if (CFG.window === "EARLY") { say("New players can register from " + when(CFG.publicOpen) + "."); return; }
+        say(""); emailStep(referenceStep);
+      } }));
     } else {
-      if (CFG.nonPlayersFull) { say("Non-player slots are full.", "err"); return; }
-      step2.appendChild(el("div", { class: "tabs" }, [
-        el("button", { class: "alt", text: "Visitor — ₹" + f.VISITOR, onclick: () => open(openForm("VISITOR")) }),
-        el("button", { class: "alt", text: "Club member (not playing) — ₹" + f.NONPLAYING, onclick: () => open(CFG.nonPlayingAccess === "OPEN" ? openForm("NONPLAYING") : linkCard("Club members who will not play", "Open the personal registration link the club sent you on WhatsApp and choose “I will not play, but I will take part”. You pay ₹" + f.NONPLAYING + " and get the jersey, breakfast and lunch.")) })
-      ]));
-      step2.appendChild(el("div", { class: "note", text: CFG.visitorMode === "OPEN" ? "Visitor: anybody can register (breakfast and lunch only)." : "Visitor (breakfast and lunch only): you choose one club member who knows you; they accept, then you pay." }));
+      kids.push(el("button", { class: "alt", text: "Visitor — ₹" + f.VISITOR, onclick: go(visitorStep) }));
+      kids.push(el("button", { class: "alt", text: "JJFC member, not playing — ₹" + f.NONPLAYING, onclick: go(() => memberStep("NONPLAYING")) }));
     }
+    kids.forEach((k) => step2.appendChild(k));
   };
-  const first = el("div", { class: "tabs" }, [
-    el("button", { text: "I will play", onclick: () => choose("PLAYER") }),
-    el("button", { text: "I will not play", onclick: () => choose("NONPLAYER") })
-  ]);
-  show(el("div", {}, top.concat([el("h2", { text: "Are you playing?" }), first, step2, holder])));
+  const top = saved ? [el("button", { class: "alt", text: "Continue my registration " + saved.regId, onclick: guard(() => statusView()) })] : [];
+  show(el("div", {}, top.concat([
+    el("h2", { text: "Are you playing?" }),
+    el("div", { class: "tabs" }, [el("button", { text: "I will play", onclick: () => choose("PLAYER") }), el("button", { text: "I will not play", onclick: () => choose("NONPLAYER") })]),
+    step2
+  ])));
 }
 
 (async function init() {
   try {
     CFG = await api("config", {});
+    $("title").textContent = CFG.edition + " Registration";
+    if (CFG.testMode) $("testbar").classList.remove("hidden");
+    if (CFG.testMode && !CFG.paymentsOn) $("testbar").textContent = "TEST MODE: no WhatsApp message is sent and payment is switched off.";
     const q = new URLSearchParams(location.search);
-    if (q.get("invite")) { const t = q.get("invite"); history.replaceState(null, "", location.pathname); return await inviteView(t); }
     if (q.get("confirm")) return await confirmView(q.get("confirm"));
     if (q.get("reg") && q.get("key")) { store("reg", { regId: q.get("reg"), key: q.get("key") }); history.replaceState(null, "", location.pathname); return await statusView(); }
-    if (q.get("reg") && store("reg")) return await statusView();
+    if (q.get("reg") && store("reg")) { history.replaceState(null, "", location.pathname); return await statusView(); }
     home();
   } catch (e) { say(e.message); }
 })();
