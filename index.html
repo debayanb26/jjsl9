@@ -427,6 +427,15 @@ function payButton(s, d) {
     if (p.mode === "YOUPI" && p.checkoutUrl) window.location.href = p.checkoutUrl; else await statusView();
   });
 }
+// fallback when the payment page did not confirm: the UTR goes to the club's verifier
+function utrBox(s, d) {
+  if (!d.canUtr) return el("div");
+  const i = el("input", { type: "text", inputmode: "numeric", maxlength: "14", placeholder: "12-digit UTR / UPI reference", autocomplete: "off" });
+  return el("div", { class: "card" }, [
+    note("Paid but not confirmed? Find the 12-digit UTR (UPI reference) in your UPI app's payment details and enter it. Do not pay again."),
+    field("UTR", i),
+    action("Send UTR for checking", async () => { await statusView(false, await api("submitUtr", { regId: s.regId, key: s.key, utr: i.value }, true)); }, "alt")]);
+}
 async function statusView(edit, known) {
   clearTimeout(pollTimer);
   const s = store("reg");
@@ -444,16 +453,22 @@ async function statusView(edit, known) {
     if (edit === true || !d.detailsDone) return detailsStep(s, d);
     const kids = [header(d), ...(d.photo ? [el("img", { class: "me", alt: "Your picture", referrerpolicy: "no-referrer", src: d.photo })] : []), note("Food: " + d.food + (d.jersey ? " · Jersey: " + d.jersey : "") + (d.position ? " · Position: " + d.position : ""))];
     if (d.status === "APPROVED_DRAFT") kids.push(msg("Your reference accepted. Pay before " + when(d.expires) + "."));
+    if (d.utrNotFound) kids.push(msg("Your last UTR was not found in the bank. Check it in your UPI app and enter it again, or contact the admin.", "err"));
     if (d.type === "MEMBER" || d.type === "OUTSIDER") kids.push(note("Your slot is held only after you press Pay, for " + CFG.holdMinutes + " minutes."));
-    kids.push(payButton(s, d), action("Change details", () => statusView(true), "alt"), withdrawButton(s));
+    kids.push(payButton(s, d), utrBox(s, d), action("Change details", () => statusView(true), "alt"), withdrawButton(s));
     return screen(4, "Pay ₹" + d.amount, kids);
   }
   if (d.status === "PENDING_PAYMENT") {
     const kids = [header(d)];
     if (d.holdUntil && (d.type === "MEMBER" || d.type === "OUTSIDER")) kids.push(note("Your slot is held until " + when(d.holdUntil) + "."));
-    kids.push(payButton(s, d), action("I have paid: check now", () => statusView(), "alt"), note("Do not pay twice. If money has left your account and this page does not update, contact the admin."));
+    kids.push(payButton(s, d), action("I have paid: check now", () => statusView(), "alt"), note("Do not pay twice. If money has left your account and this page does not update, enter the UTR below."), utrBox(s, d));
     screen(4, "Pay ₹" + d.amount, kids);
     return poll(30);
+  }
+  if (d.status === "UTR_CHECK") {
+    screen(4, "Payment being checked", [header(d), msg("We got your UTR. The club will check it in the bank" + (d.holdUntil ? " by " + when(d.holdUntil) : "") + ". Your place is held until then. Do not pay again."),
+      action("Check now", () => statusView(), "alt")]);
+    return poll(120);
   }
   if (d.status === "PAID") {
     screen(4, "Payment received", [header(d), msg(d.held ? "We have your payment, but the admin has to check your place. You will be contacted." : "We are confirming your registration.", d.held ? "err" : "ok")]);
