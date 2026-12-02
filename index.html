@@ -108,7 +108,7 @@ function picker(mode, onPick, onType) {
         });
         if (byNumber && !full) box.appendChild(el("div", { class: "note", text: forRef ? "Not seeing your reference? Type all 10 digits, or their name." : "Not seeing yourself? Type all 10 digits, or your name." }));
       } catch (e) { say(e.message); }
-    }, 500);
+    }, 350);
   });
   return el("div", {}, [q, box]);
 }
