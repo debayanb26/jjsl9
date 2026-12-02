@@ -210,20 +210,8 @@ function action(label, fn, cls) {
 function backHome() { return el("button", { class: "alt", text: "Back to start", onclick: () => { say(""); home(); } }); }
 function afterSend(d, s) { if (d && d.sendFailed) { say("Saved, but your link could not be sent."); $("banner").appendChild(resendButton(s)); } }
 async function openRegistration(d) {
-  const sess = session(); if (sess) session(Object.assign(sess, { has: true }));
   const s = { regId: d.regId, key: d.key };
   store("reg", s); await statusView(false, d); afterSend(d, s);
-}
-// this email already has a saved registration: offer its link before starting anything new
-function afterEmail(next) {
-  const sess = session();
-  if (!sess || !sess.has) return next();
-  screen(2, "You already have a saved registration", [
-    note("This verified email has a registration in progress or completed. The link goes only to the email and mobile number saved on it."),
-    action("Send my link again", async () => { const d = await authed("resendLink", {}); say(d.sent ? "Sent to the saved email and number." : "No open registration was found for this email.", d.sent ? "ok" : "err"); }),
-    action("Start another registration", async () => { say(""); await next(); }, "alt"),
-    backHome()
-  ]);
 }
 // on a registration's own screens
 function resendButton(s) {
@@ -233,22 +221,30 @@ function resendButton(s) {
   }, "alt");
 }
 
-// step 1: email code
-function emailStep(next) {
-  if (session()) return afterEmail(next);
+// step 1: type the email. Members (player or not): nothing more, their phone code proves who they are.
+// New players and visitors also confirm the email with a code, so nobody can aim our emails at a stranger.
+function emailStep(next, needCode) {
+  const sess = session();
+  if (sess && (!needCode || sess.ver)) return next();
   const email = el("input", { type: "email", placeholder: "you@example.com", autocomplete: "email" });
+  if (sess) email.value = sess.email;
+  const msgNote = note("Your registration link, payment confirmation and QR coupons go to this email. Type it carefully. If it is wrong, tell the club and we will send everything to the right one.");
+  if (!needCode) {
+    return screen(1, "Your email", [msgNote, field("Email", email), action("Continue", async () => {
+      const d = await api("startSession", { email: email.value.trim() }, true);
+      session({ email: email.value.trim().toLowerCase(), session: d.session });
+      await next();
+    }), backHome()]);
+  }
   const code = el("input", { inputmode: "numeric", maxlength: "6", autocomplete: "one-time-code", placeholder: "6-digit code" });
   const second = el("div", { class: "hidden" }, [field("Code from your email", code), action("Verify email", async () => {
     const d = await api("verifyEmailCode", { email: email.value.trim(), code: code.value.trim() }, true);
-    session({ email: email.value.trim().toLowerCase(), session: d.session, has: d.openRegistrations > 0 });
-    await afterEmail(next);
+    session({ email: email.value.trim().toLowerCase(), session: d.session, ver: true });
+    await next();
   })]);
-  screen(1, "Verify your email", [
-    note("Your registration link, payment confirmation and QR coupons go to this email."),
-    field("Email", email),
+  screen(1, "Verify your email", [msgNote, field("Email", email),
     action("Email me a code", async () => { const d = await api("sendEmailCode", { email: email.value.trim() }, true); second.classList.remove("hidden"); if (d.sendFailed) say("The email could not be sent. Try again in a minute."); else say("Code sent. Check your inbox and spam folder.", "ok"); }),
-    second, backHome()
-  ]);
+    second, backHome()]);
 }
 
 // a member's masked numbers as buttons; tapping one asks for it in full in the given box
@@ -300,10 +296,10 @@ function memberStep(mode) {
     } catch (e) { say(e.message); }
   };
   screen(2, mode === "NONPLAYING" ? "Non-playing member — ₹" + CFG.fees.NONPLAYING : "Find your name", [
-    note("Choose your own name. If it is not listed, you may already have a registration: verify the email you used for it to get your link again."),
+    note("Choose your own name. If it is not listed, you may already have a registration: use the link we sent you when you registered."),
     picker(mode, pick, forget), area,
     ...(mode === "NONPLAYING" ? [] : [
-      note("Played with us long ago, or still cannot find yourself? Register through a JJFC reference. (Already registered? Verify the email you used instead.)"),
+      note("Played with us long ago, or still cannot find yourself? Register through a JJFC reference. (Already registered? Use the link we sent you.)"),
       action("My name is not here: register with a JJFC reference", async () => { say(""); referenceStep(); }, "alt")
     ]),
     backHome()
@@ -332,7 +328,7 @@ function referenceStep() {
     area.appendChild(field("Reference's number", refInput));
   };
   screen(2, "Player with a JJFC reference", [
-    note("Choose a JJFC member who knows you. They get a WhatsApp message to approve or reject within " + CFG.refHours + " hours. Ask them first. Check your own number carefully: your link is sent to it."),
+    note("Choose a JJFC member who knows you. You get a link to send them on WhatsApp. They approve with a code sent to their own number, within " + CFG.refHours + " hours. Ask them first. Check your own number carefully: your link is sent to it."),
     field("Your full name", name), field("Your mobile (WhatsApp)", phone),
     el("h2", { text: "Find your reference" }), picker("REFERENCE", pick, forget), area,
     action("Send request", async () => {
@@ -445,8 +441,10 @@ async function statusView(edit, known) {
   const again = () => el("button", { class: "alt", text: "Start a new registration", onclick: () => { store("reg", null); home(); } });
   const msg = (text, cls) => el("div", { class: "msg " + (cls || "ok"), text });
   if (d.status === "AWAITING_REFS") {
-    screen(2, "Waiting for your reference", [header(d), msg("Your request was sent to your reference. They have until " + when(d.expires) + " to answer."),
-      note("You will get the answer by WhatsApp and email. You can close this page and come back with the link emailed to you."), withdrawButton(s)]);
+    const text = "Hi, I registered for " + CFG.edition + " and named you as my JJFC reference. Please open this link and approve it. You will get a WhatsApp code on your own number to confirm it is you: " + d.refLink;
+    screen(2, "Ask your reference to approve", [header(d), msg("Send this link to your reference on WhatsApp. They have until " + when(d.expires) + " to approve."),
+      el("button", { text: "Send the link to my reference on WhatsApp", onclick: () => window.open("https://wa.me/?text=" + encodeURIComponent(text), "_blank", "noopener") }),
+      note("Only your reference can approve: a code goes to their own WhatsApp number. You will get the answer by email. You can close this page and come back with the link emailed to you."), withdrawButton(s)]);
     return poll(30);
   }
   if (d.status === "DRAFT" || d.status === "APPROVED_DRAFT") {
@@ -477,8 +475,8 @@ async function statusView(edit, known) {
   if (d.status === "CONFIRMED") {
     return screen(5, "Registration confirmed", [header(d), msg("Your QR coupons (" + (d.type === "VISITOR" ? "breakfast and lunch" : "breakfast, lunch and jersey") + ") have been emailed to you. Check spam if you do not see them."), again()]);
   }
-  const why = { REJECTED: "Your reference did not accept the request.", EXPIRED: "The time limit passed. Please register again.", CANCELLED: "This registration was cancelled." }[d.status] || "Status: " + d.status;
-  screen(2, "Registration closed", [header(d), msg(why, "err"), again()]);
+  const why = { REJECTED: "Your reference did not accept the request.", EXPIRED: "The time limit passed. If you already paid, enter your UTR below. If not, register again.", CANCELLED: "This registration was cancelled." }[d.status] || "Status: " + d.status;
+  screen(2, "Registration closed", [header(d), msg(why, "err"), utrBox(s, d), again()]);
 }
 
 // ---------- reference page: nothing happens until a button is pressed ----------
@@ -489,13 +487,17 @@ async function confirmView(token) {
     note("Approve only if you personally know this person. You can be reference for a limited number of players.")]);
   if (info.status !== "PENDING") card.appendChild(el("div", { class: "msg ok", text: info.status === "CONFIRMED" ? "You approved this request." : info.status === "REJECTED" ? "You rejected this request." : "This request is closed." }));
   else {
+    const code = el("input", { inputmode: "numeric", maxlength: "6", autocomplete: "one-time-code", placeholder: "6-digit code" });
     const decide = async (decision) => {
-      await api("decideRef", { token, decision }, true);
+      await api("decideRef", { token, decision, code: code.value.trim() }, true);
       say(decision === "APPROVE" ? "Approved. Thank you." : "Rejected. Thank you.", "ok");
       card.querySelectorAll("button").forEach((b) => b.remove());
+      box.classList.add("hidden");
     };
-    card.appendChild(action("Approve: I know them", () => decide("APPROVE")));
-    card.appendChild(action("Reject", () => decide("REJECT"), "alt"));
+    const box = el("div", { class: "hidden" }, [field("Code sent to your WhatsApp", code), action("Approve: I know them", () => decide("APPROVE")), action("Reject", () => decide("REJECT"), "alt")]);
+    card.appendChild(note("To confirm it is you, we send a code to your own number on the club list. Nobody else can answer for you."));
+    (info.phones || []).forEach((p, idx) => card.appendChild(action("Send the code to " + p, async () => { await api("startRefOtp", { token, which: idx }, true); box.classList.remove("hidden"); say("Code sent to your WhatsApp.", "ok"); }, "alt")));
+    card.appendChild(box);
   }
   show(card);
 }
@@ -509,7 +511,7 @@ function home() {
   if (CFG.window === "BEFORE") return show(el("div", { class: "card", text: "Registration opens on " + when(CFG.earlyOpen) + "." }));
   if (CFG.window === "CLOSED") return show(el("div", { class: "card", text: "Registration is closed." }));
   const saved = store("reg"), step2 = el("div", {});
-  const go = (next) => () => { say(""); emailStep(next); };
+  const go = (next, needCode) => () => { say(""); emailStep(next, needCode); };
   const choose = (kind) => {
     say(""); step2.textContent = "";
     const kids = [];
@@ -520,10 +522,10 @@ function home() {
       kids.push(el("button", { class: "alt", text: "I have a JJFC member as reference", onclick: () => {
         if (!CFG.allowRefs) { say("New players cannot register this time."); return; }
         if (CFG.window === "EARLY") { say("New players can register from " + when(CFG.publicOpen) + "."); return; }
-        say(""); emailStep(referenceStep);
+        say(""); emailStep(referenceStep, true);
       } }));
     } else {
-      kids.push(el("button", { class: "alt", text: "Visitor — ₹" + f.VISITOR, onclick: go(visitorStep) }));
+      kids.push(el("button", { class: "alt", text: "Visitor — ₹" + f.VISITOR, onclick: go(visitorStep, true) }));
       kids.push(el("button", { class: "alt", text: "JJFC member, not playing — ₹" + f.NONPLAYING, onclick: go(() => memberStep("NONPLAYING")) }));
     }
     kids.forEach((k) => step2.appendChild(k));
