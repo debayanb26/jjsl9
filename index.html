@@ -296,7 +296,7 @@ function memberStep(mode) {
         const second = el("div", { class: "hidden" }, [field("Code from WhatsApp", code), action("Verify number", async () => openRegistration(await authed("verifyMemberOtp", Object.assign(ids(), { code: code.value.trim() }))))]);
         kids.push(action(p.typed ? "This is me: send WhatsApp code to " + p.typed : "Send WhatsApp code", async () => {
           const r = await authed("startMemberOtp", ids()); second.classList.remove("hidden");
-          if (r.sendFailed) say("The code could not be sent. Try again in a minute."); else say("Code sent on WhatsApp. If it does not arrive, wait a minute before asking again.", "ok");
+          if (r.sendFailed) say("The code could not be sent. Try again in a minute."); else say("Code sent on WhatsApp, from a business chat named OTP. If it does not arrive, wait a minute before asking again.", "ok");
         }), second);
       }
       kids.forEach((k) => area.appendChild(k));
