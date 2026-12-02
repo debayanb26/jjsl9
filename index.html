@@ -82,6 +82,7 @@ function picker(mode, onPick, onType) {
   const q = el("input", { type: "search", placeholder: forRef ? "Reference\u2019s name (2\u20133 letters), or 5 digits of their number" : "2\u20133 letters of your name, or 5 digits of your number", autocomplete: "off" });
   const tell = (t) => { box.textContent = ""; box.appendChild(el("div", { class: "note", text: t })); };
   let timer;
+  const found = {};
   q.addEventListener("input", () => {
     clearTimeout(timer);
     if (onType) onType();   // searching again: forget the name chosen before
@@ -97,7 +98,9 @@ function picker(mode, onPick, onType) {
       tell("Searching…");
       try {
         // a part-typed number is looked up by its first 5 digits only
-        const hits = await authed("searchMembers", { q: byNumber && !full ? digits.slice(0, 5) : typed, mode });
+        const key = (byNumber && !full ? digits.slice(0, 5) : typed).toLowerCase(), old = found[key];
+        const hits = old && Date.now() - old.at < 60000 ? old.hits : await authed("searchMembers", { q: byNumber && !full ? digits.slice(0, 5) : typed, mode });
+        found[key] = { at: Date.now(), hits };   // typing again or backspacing within a minute costs no call
         if (q.value.trim() !== typed) return;   // an older answer arriving late
         if (!hits.length) { tell(forRef ? "No JJFC reference found. Try another spelling, their pet name or their number. Not every member can be a reference." : full ? "This number is not in the list. Try your name or pet name." : byNumber ? "No number starts with these digits. Try your name or pet name." : "No name found. Try another spelling, your pet name or your number."); return; }
         box.textContent = "";
@@ -197,7 +200,9 @@ function session(v) {
   } catch (e) { return null; }
 }
 // calls that need a verified email
+let sessionWait = null;
 async function authed(action, data) {
+  if (sessionWait) await sessionWait;
   try { return await api(action, Object.assign({}, data, session()), true); }
   catch (e) { if (e.code === "SESSION") { session(null); emailStep(home); } throw e; }
 }
@@ -231,8 +236,11 @@ function emailStep(next, needCode) {
   const msgNote = note("Your registration link, payment confirmation and QR coupons go to this email. Type it carefully. If it is wrong, tell the club and we will send everything to the right one.");
   if (!needCode) {
     return screen(1, "Your email", [msgNote, field("Email", email), action("Continue", async () => {
-      const d = await api("startSession", { email: email.value.trim() }, true);
-      session({ email: email.value.trim().toLowerCase(), session: d.session });
+      const typed = email.value.trim();
+      if (!/^\S+@\S+\.\S+$/.test(typed)) throw new Error("Type a valid email address.");
+      // the next screen opens at once; the session is fetched meanwhile and the first call waits for it (authed)
+      sessionWait = api("startSession", { email: typed }, true).then((d) => { session({ email: typed.toLowerCase(), session: d.session }); sessionWait = null; },
+        (x) => { sessionWait = null; session(null); say(x.message); emailStep(next); });
       await next();
     }), backHome()]);
   }
@@ -266,8 +274,7 @@ function memberStep(mode) {
     forget();
     const mine = turn;
     try {
-      area.appendChild(note("Please wait…"));
-      const d = await authed("memberPhones", { memberId: p.memberId });
+      const d = p;   // the search answer already has the name and the masked numbers: no second round trip
       if (mine !== turn) return;
       area.textContent = "";
       const nonPlaying = mode === "NONPLAYING";
@@ -473,7 +480,7 @@ async function statusView(edit, known) {
     return d.held ? undefined : poll(30);
   }
   if (d.status === "CONFIRMED") {
-    return screen(5, "Registration confirmed", [header(d), msg("Your QR coupons (" + (d.type === "VISITOR" ? "breakfast and lunch" : "breakfast, lunch and jersey") + ") have been emailed to you. Check spam if you do not see them."), again()]);
+    return screen(5, "Registration confirmed", [header(d), msg("Your QR coupons (" + (d.type === "VISITOR" ? "breakfast and lunch" : "breakfast, lunch and jersey") + ") are being emailed to you (it can take a minute). Check spam if you do not see them."), again()]);
   }
   const why = { REJECTED: "Your reference did not accept the request.", EXPIRED: "The time limit passed. If you already paid, enter your UTR below. If not, register again.", CANCELLED: "This registration was cancelled." }[d.status] || "Status: " + d.status;
   screen(2, "Registration closed", [header(d), msg(why, "err"), utrBox(s, d), again()]);
