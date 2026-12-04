@@ -475,13 +475,16 @@ async function statusView(edit, known) {
     if (d.status === "APPROVED_DRAFT") kids.push(msg("Your reference accepted. Pay before " + when(d.expires) + "."));
     if (d.utrNotFound) kids.push(msg("Your last UTR was not found in the bank. Check it in your UPI app and enter it again, or contact the admin.", "err"));
     if (d.type === "MEMBER" || d.type === "OUTSIDER") kids.push(note("Your slot is held only after you press Pay, for " + CFG.holdMinutes + " minutes."));
-    kids.push(payButton(s, d), utrBox(s, d), action("Change details", () => statusView(true), "alt"), withdrawButton(s));
+    // after Pay was pressed once, the UTR upload comes first: this is where the payment page sends an unconfirmed payer
+    if (d.canUtr) kids.push(msg("Payment not confirmed yet. If money left your account, do not pay again: send the UTR below.", "err"), utrBox(s, d));
+    kids.push(payButton(s, d), action("Change details", () => statusView(true), "alt"), withdrawButton(s));
     return screen(4, "Pay ₹" + d.amount, kids);
   }
   if (d.status === "PENDING_PAYMENT") {
     const kids = [header(d)];
     if (d.holdUntil && (d.type === "MEMBER" || d.type === "OUTSIDER")) kids.push(note("Your slot is held until " + when(d.holdUntil) + "."));
-    kids.push(payButton(s, d), action("I have paid: check now", () => statusView(), "alt"), note("Do not pay twice. If money has left your account and this page does not update, enter the UTR below."), utrBox(s, d));
+    if (d.canUtr) kids.push(msg("Payment not confirmed yet. If money left your account, do not pay again: send the UTR below.", "err"), utrBox(s, d));
+    kids.push(action("I have paid: check now", () => statusView(), "alt"), payButton(s, d));
     screen(4, "Pay ₹" + d.amount, kids);
     return poll(30);
   }
