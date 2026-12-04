@@ -430,21 +430,36 @@ function payButton(s, d) {
     if (p.mode === "YOUPI" && p.checkoutUrl) window.location.href = p.checkoutUrl; else await statusView();
   });
 }
+// the whole screenshot, longest side 1280 px, JPEG, so the UTR stays readable
+async function shotPhoto(file) {
+  const bmp = await createImageBitmap(file), k = Math.min(1, 1280 / Math.max(bmp.width, bmp.height));
+  const c = el("canvas", { width: String(Math.round(bmp.width * k)), height: String(Math.round(bmp.height * k)) });
+  c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+  let q = 0.8, out = c.toDataURL("image/jpeg", q);
+  while (out.length > 590000 && q > 0.3) out = c.toDataURL("image/jpeg", q -= 0.1);
+  return out;
+}
 // fallback when the payment page did not confirm: the UTR goes to the club's verifier
 function utrBox(s, d) {
   if (!d.canUtr) return el("div");
   const i = el("input", { type: "text", inputmode: "numeric", maxlength: "14", placeholder: "12-digit UTR / UPI reference", autocomplete: "off" });
+  const pic = el("input", { type: "file", accept: "image/*" });
   return el("div", { class: "card" }, [
-    note("Paid but not confirmed? Find the 12-digit UTR (UPI reference) in your UPI app's payment details and enter it. Do not pay again."),
-    field("UTR", i),
-    action("Send UTR for checking", async () => { await statusView(false, await api("submitUtr", { regId: s.regId, key: s.key, utr: i.value }, true)); }, "alt")]);
+    note("Paid but not confirmed? Find the 12-digit UTR (UPI reference) in your UPI app's payment details, enter it and attach the payment screenshot. Do not pay again."),
+    field("UTR", i), field("Screenshot of the payment", pic),
+    action("Send for checking", async () => {
+      if (!pic.files[0]) throw new Error("Attach the screenshot of the payment.");
+      let shot;
+      try { shot = await shotPhoto(pic.files[0]); } catch (e) { throw new Error("That picture could not be read. Choose a JPG or PNG."); }
+      await statusView(false, await api("submitUtr", { regId: s.regId, key: s.key, utr: i.value, shot }, true));
+    }, "alt")]);
 }
 async function statusView(edit, known) {
   clearTimeout(pollTimer);
   const s = store("reg");
   if (!s) return home();
   const d = known || await api("status", { regId: s.regId, key: s.key }, true);
-  const poll = (sec) => { pollTimer = setTimeout(guard(() => statusView()), sec * 1000); };
+  const poll = (sec) => { pollTimer = setTimeout(guard(() => [...document.querySelectorAll("input[type=file]")].some((f) => f.files.length) ? poll(sec) : statusView()), sec * 1000); };
   const again = () => el("button", { class: "alt", text: "Start a new registration", onclick: () => { store("reg", null); home(); } });
   const msg = (text, cls) => el("div", { class: "msg " + (cls || "ok"), text });
   if (d.status === "AWAITING_REFS") {
@@ -496,10 +511,14 @@ async function confirmView(token) {
   else {
     const code = el("input", { inputmode: "numeric", maxlength: "6", autocomplete: "one-time-code", placeholder: "6-digit code" });
     const decide = async (decision) => {
-      await api("decideRef", { token, decision, code: code.value.trim() }, true);
+      const r = await api("decideRef", { token, decision, code: code.value.trim() }, true);
       say(decision === "APPROVE" ? "Approved. Thank you." : "Rejected. Thank you.", "ok");
       card.querySelectorAll("button").forEach((b) => b.remove());
       box.classList.add("hidden");
+      if (r.applicantPhone) {
+        const text = "Your application for " + CFG.edition + " is approved by " + r.refName + ". Please continue using the link in your email and pay the registration fee.";
+        card.appendChild(el("button", { text: "Tell " + r.applicantName + " on WhatsApp", onclick: () => window.open("https://wa.me/91" + r.applicantPhone + "?text=" + encodeURIComponent(text), "_blank", "noopener") }));
+      }
     };
     const box = el("div", { class: "hidden" }, [field("Code sent to your WhatsApp", code), action("Approve: I know them", () => decide("APPROVE")), action("Reject", () => decide("REJECT"), "alt")]);
     card.appendChild(note("To confirm it is you, we send a code to your own number on the club list. Nobody else can answer for you."));
